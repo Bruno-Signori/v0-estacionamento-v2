@@ -63,28 +63,18 @@ export default function RegistroEntrada() {
         throw new Error("Tipo de veículo não encontrado")
       }
 
-      const response = await fetch("/api/entrada", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          placa: plate,
-          tipoVeiculoId: tipoVeiculoObj.id,
-        }),
-      })
+      const { registrarEntrada } = await import("./lib/api/ticket")
+      const ticket = await registrarEntrada(plate, tipoVeiculoObj.id)
 
-      const data = await response.json()
-
-      if (!response.ok) {
-        throw new Error(data.error || "Erro ao registrar entrada")
+      if (!ticket) {
+        throw new Error("Erro ao registrar entrada")
       }
 
       setTicketData({
-        ticketNumber: data.ticket.nr_ticket,
-        plate: data.ticket.nr_placa,
+        ticketNumber: ticket.nr_ticket,
+        plate: ticket.nr_placa,
         vehicleType,
-        entryTime: new Date(data.ticket.dt_entrada),
+        entryTime: new Date(ticket.dt_entrada),
       })
     } catch (error: any) {
       console.error("Erro ao registrar entrada:", error)
