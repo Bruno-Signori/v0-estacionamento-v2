@@ -112,7 +112,7 @@ export function FotoEntrada({
       setStreamAtivo(stream)
       setPreparandoCamera(false)
     } catch (error) {
-      console.error("[v0] Erro ao acessar a câmera:", error)
+      console.error("Erro ao acessar a câmera:", error)
       if (sessao !== sessaoCameraRef.current) return
       setPreparandoCamera(false)
       setCameraAberta(false)
@@ -146,7 +146,7 @@ export function FotoEntrada({
       fecharCamera()
       onSelecionar(arquivo)
     } catch (error) {
-      console.error("[v0] Erro ao capturar foto:", error)
+      console.error("Erro ao capturar foto:", error)
       setCapturando(false)
       setErro("Não foi possível capturar a foto. Tente novamente.")
     }

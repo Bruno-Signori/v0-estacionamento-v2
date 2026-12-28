@@ -234,6 +234,27 @@ export function VehicleDetails({ vehicleInfo, pricingTables, onFinishExit }: Veh
             </div>
           </div>
 
+          {/* Foto registrada na entrada */}
+          {vehicleInfo.photoUrl && (
+            <div className="space-y-2">
+              <div className="text-sm text-gray-500">Foto da entrada</div>
+              <a
+                href={vehicleInfo.photoUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                title="Abrir foto do veículo"
+                className="block overflow-hidden rounded-xl border border-gray-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-green-500"
+              >
+                <img
+                  src={vehicleInfo.photoUrl}
+                  alt={`Foto do veículo de placa ${vehicleInfo.plate} registrada na entrada`}
+                  className="h-48 w-full object-cover"
+                  loading="lazy"
+                />
+              </a>
+            </div>
+          )}
+
           {/* Seletor de tabela de cobrança */}
           <div className="space-y-3">
             <Label htmlFor="pricing-table" className="text-gray-700">

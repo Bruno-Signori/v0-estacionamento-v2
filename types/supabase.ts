@@ -222,6 +222,7 @@ export interface Database {
           tp_pagamento: string | null
           fl_pago: boolean
           ds_observacoes: string | null
+          ds_foto_url: string | null
           dt_criacao: string
           dt_atualizacao: string | null
         }
@@ -239,6 +240,7 @@ export interface Database {
           tp_pagamento?: string | null
           fl_pago?: boolean
           ds_observacoes?: string | null
+          ds_foto_url?: string | null
           dt_criacao?: string
           dt_atualizacao?: string | null
         }
@@ -256,6 +258,7 @@ export interface Database {
           tp_pagamento?: string | null
           fl_pago?: boolean
           ds_observacoes?: string | null
+          ds_foto_url?: string | null
           dt_criacao?: string
           dt_atualizacao?: string | null
         }

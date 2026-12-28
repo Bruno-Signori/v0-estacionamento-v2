@@ -1,5 +1,11 @@
 import { NextResponse } from "next/server"
 import { supabase } from "@/lib/supabase"
+import {
+  TAMANHO_MAXIMO_FOTO_BYTES,
+  detectarMimeDaImagem,
+  removerFotoDoTicket,
+  salvarFotoDoTicket,
+} from "@/lib/fotos-ticket"
 
 function obterDataHoraBrasil(): string {
   const agora = new Date()
@@ -58,11 +64,58 @@ async function gerarNumeroTicketDiario(): Promise<string> {
 
 export async function POST(request: Request) {
   try {
-    const body = await request.json()
-    const { placa, tipoVeiculoId, marca, modelo, cor } = body
+    const contentType = request.headers.get("content-type") ?? ""
+    let placa: unknown
+    let tipoVeiculoId: unknown
+    let marca: string | undefined
+    let modelo: string | undefined
+    let cor: string | undefined
+    let arquivoFoto: File | null = null
+
+    if (contentType.includes("multipart/form-data")) {
+      const formulario = await request.formData()
+      placa = formulario.get("placa")
+      tipoVeiculoId = formulario.get("tipoVeiculoId")
+      marca = (formulario.get("marca") as string | null) ?? undefined
+      modelo = (formulario.get("modelo") as string | null) ?? undefined
+      cor = (formulario.get("cor") as string | null) ?? undefined
+
+      const fotoRecebida = formulario.get("foto")
+      if (fotoRecebida instanceof File && fotoRecebida.size > 0) {
+        arquivoFoto = fotoRecebida
+      }
+    } else {
+      const body = await request.json()
+      placa = body.placa
+      tipoVeiculoId = body.tipoVeiculoId
+      marca = body.marca
+      modelo = body.modelo
+      cor = body.cor
+    }
 
     if (!placa || !tipoVeiculoId) {
       return NextResponse.json({ error: "Placa e tipo de veículo são obrigatórios" }, { status: 400 })
+    }
+
+    let fotoBytes: Uint8Array | null = null
+    let fotoMime: string | null = null
+
+    if (arquivoFoto) {
+      if (arquivoFoto.size > TAMANHO_MAXIMO_FOTO_BYTES) {
+        return NextResponse.json({ error: "A foto deve ter no máximo 10 MB" }, { status: 413 })
+      }
+
+      const bytes = new Uint8Array(await arquivoFoto.arrayBuffer())
+      const mimeDetectado = detectarMimeDaImagem(bytes)
+      if (!mimeDetectado) {
+        return NextResponse.json(
+          { error: "Formato de foto não suportado. Envie uma imagem JPG, PNG ou WEBP" },
+          { status: 400 },
+        )
+      }
+
+      fotoBytes = bytes
+      fotoMime = mimeDetectado
     }
 
     const placaFormatada = placa
@@ -167,6 +220,30 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Falha ao criar ticket" }, { status: 500 })
     }
 
+    let ticketFinal = ticketCriado
+    let fotoSalva = false
+
+    if (fotoBytes && fotoMime) {
+      const enviada = await salvarFotoDoTicket(numeroTicket, fotoBytes, fotoMime)
+
+      if (enviada) {
+        const { data: ticketComFoto, error: fotoError } = await supabase
+          .from("ticket")
+          .update({ ds_foto_url: enviada.url })
+          .eq("id", ticketCriado.id)
+          .select()
+          .single()
+
+        if (fotoError || !ticketComFoto) {
+          console.error("Erro ao vincular foto ao ticket:", fotoError)
+          await removerFotoDoTicket(enviada.caminho)
+        } else {
+          ticketFinal = ticketComFoto
+          fotoSalva = true
+        }
+      }
+    }
+
     // Registrar no histórico
     try {
       await supabase.from("historico_operacao").insert({
@@ -181,13 +258,18 @@ export async function POST(request: Request) {
           modelo,
           cor,
           modo: marca || modelo ? "automatico" : "manual",
+          foto_url: ticketFinal.ds_foto_url ?? null,
         },
       })
     } catch (error) {
       console.error("Erro ao registrar histórico:", error)
     }
 
-    return NextResponse.json({ ticket: ticketCriado })
+    return NextResponse.json({
+      ticket: ticketFinal,
+      fotoSalva,
+      avisoFoto: arquivoFoto && !fotoSalva ? "A entrada foi registrada, mas não foi possível salvar a foto." : null,
+    })
   } catch (error) {
     console.error("Erro na API de entrada:", error)
     return NextResponse.json({ error: "Erro interno do servidor" }, { status: 500 })

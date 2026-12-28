@@ -225,9 +225,26 @@ export default function PatioPage() {
               <CardContent className="p-6">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                   <div className="flex items-center gap-4">
-                    <div className="bg-gray-100 p-3 rounded-lg">
-                      <Car className="h-6 w-6 text-gray-600" />
-                    </div>
+                    {ticket.ds_foto_url ? (
+                      <a
+                        href={ticket.ds_foto_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title="Abrir foto do veículo"
+                        className="block h-16 w-16 flex-shrink-0 overflow-hidden rounded-lg bg-gray-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                      >
+                        <img
+                          src={ticket.ds_foto_url}
+                          alt={`Foto do veículo de placa ${ticket.nr_placa}`}
+                          className="h-full w-full object-cover"
+                          loading="lazy"
+                        />
+                      </a>
+                    ) : (
+                      <div className="bg-gray-100 p-3 rounded-lg">
+                        <Car className="h-6 w-6 text-gray-600" />
+                      </div>
+                    )}
                     <div>
                       <div className="flex items-center gap-2 mb-1">
                         <h3 className="text-lg font-semibold text-gray-900">{ticket.nr_placa}</h3>

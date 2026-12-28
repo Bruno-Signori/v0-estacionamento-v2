@@ -75,6 +75,17 @@ async function criarCanvasDaFoto(arquivo: File): Promise<HTMLCanvasElement> {
   }
 }
 
+async function prepararFotoParaEnvio(arquivo: File): Promise<Blob> {
+  try {
+    const canvas = await criarCanvasDaFoto(arquivo)
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.85))
+    if (blob) return blob
+  } catch (error) {
+    console.error("Erro ao reduzir a foto para envio:", error)
+  }
+  return arquivo
+}
+
 function criarRecorteCentral(canvas: HTMLCanvasElement): HTMLCanvasElement | null {
   const largura = Math.round(canvas.width * 0.7)
   const altura = Math.round(canvas.height * 0.3)
@@ -128,6 +139,7 @@ export default function EntradaAutomaticaPage() {
   const [tipoVeiculoId, setTipoVeiculoId] = useState("")
   const [tiposVeiculo, setTiposVeiculo] = useState<TipoVeiculo[]>([])
   const [resultadoOcr, setResultadoOcr] = useState<ResultadoOcr>(null)
+  const [fotoSalva, setFotoSalva] = useState(true)
   const [erro, setErro] = useState<string | null>(null)
   const [mensagemStatus, setMensagemStatus] = useState("")
 
@@ -156,7 +168,7 @@ export default function EntradaAutomaticaPage() {
         workerRef.current = worker
         return worker
       } catch (error) {
-        console.error("[v0] Erro ao inicializar o OCR:", error)
+        console.error("Erro ao inicializar o OCR:", error)
         return null
       }
     }
@@ -182,7 +194,7 @@ export default function EntradaAutomaticaPage() {
         if (Array.isArray(dados)) setTiposVeiculo(dados)
       })
       .catch((error) => {
-        console.error("[v0] Erro ao carregar tipos de veículo:", error)
+        console.error("Erro ao carregar tipos de veículo:", error)
         setErro("Não foi possível carregar os tipos de veículo. Recarregue a página.")
       })
   }, [])
@@ -241,7 +253,7 @@ export default function EntradaAutomaticaPage() {
             }
           }
         } catch (error) {
-          console.error("[v0] Erro ao consultar veículo cadastrado:", error)
+          console.error("Erro ao consultar veículo cadastrado:", error)
         }
       } else {
         setPlaca("")
@@ -250,7 +262,7 @@ export default function EntradaAutomaticaPage() {
 
       setEtapa("confirmacao")
     } catch (error) {
-      console.error("[v0] Erro ao analisar a foto:", error)
+      console.error("Erro ao analisar a foto:", error)
       if (analiseId !== analiseIdRef.current) return
       setPlaca("")
       setResultadoOcr("nao-encontrada")
@@ -266,6 +278,7 @@ export default function EntradaAutomaticaPage() {
     setPlaca("")
     setTipoVeiculoId("")
     setResultadoOcr(null)
+    setFotoSalva(true)
     setErro(null)
     setMensagemStatus("")
     const previewUrl = URL.createObjectURL(arquivo)
@@ -284,6 +297,7 @@ export default function EntradaAutomaticaPage() {
     setPlaca("")
     setTipoVeiculoId("")
     setResultadoOcr(null)
+    setFotoSalva(true)
     setErro(null)
     setMensagemStatus("")
   }
@@ -307,19 +321,23 @@ export default function EntradaAutomaticaPage() {
     setEtapa("registrando")
 
     try {
+      const formulario = new FormData()
+      formulario.append("placa", placaNormalizada)
+      formulario.append("tipoVeiculoId", String(tipoVeiculoId))
+      formulario.append("foto", await prepararFotoParaEnvio(foto.arquivo), "foto-veiculo.jpg")
+
       const resposta = await fetch("/api/entrada", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          placa: placaNormalizada,
-          tipoVeiculoId: Number(tipoVeiculoId),
-        }),
+        body: formulario,
       })
       const dados = await resposta.json()
 
       if (!resposta.ok) {
         throw new Error(dados?.error || "Erro ao registrar a entrada")
       }
+
+      const salvouFoto = Boolean(dados?.fotoSalva)
+      setFotoSalva(salvouFoto)
 
       const tipoSelecionado = tiposVeiculo.find((tipo) => String(tipo.id) === tipoVeiculoId)
       const ticketData = {
@@ -333,13 +351,17 @@ export default function EntradaAutomaticaPage() {
       setEtapa("imprimindo")
       await printTicketAuto(ticketData)
 
-      setMensagemStatus(`Entrada ${ticketData.ticketNumber} registrada com sucesso!`)
+      setMensagemStatus(
+        salvouFoto
+          ? `Entrada ${ticketData.ticketNumber} registrada com sucesso!`
+          : `Entrada ${ticketData.ticketNumber} registrada, mas não foi possível salvar a foto.`,
+      )
       setEtapa("concluido")
       timerResetRef.current = setTimeout(() => {
         removerFoto()
-      }, 2500)
+      }, salvouFoto ? 2500 : 6000)
     } catch (error) {
-      console.error("[v0] Erro ao registrar entrada:", error)
+      console.error("Erro ao registrar entrada:", error)
       setErro(error instanceof Error ? error.message : "Erro ao registrar a entrada")
       setEtapa("confirmacao")
     }
@@ -370,12 +392,15 @@ export default function EntradaAutomaticaPage() {
                   ? "border-blue-200 bg-blue-50 text-blue-700"
                   : etapa === "imprimindo"
                     ? "border-yellow-200 bg-yellow-50 text-yellow-700"
-                    : "border-green-200 bg-green-50 text-green-700"
+                    : fotoSalva
+                      ? "border-green-200 bg-green-50 text-green-700"
+                      : "border-amber-200 bg-amber-50 text-amber-800"
               }`}
             >
               {etapa === "registrando" && <Loader2 className="h-5 w-5 flex-shrink-0 animate-spin" />}
               {etapa === "imprimindo" && <Printer className="h-5 w-5 flex-shrink-0 animate-pulse" />}
-              {etapa === "concluido" && <Check className="h-5 w-5 flex-shrink-0" />}
+              {etapa === "concluido" && fotoSalva && <Check className="h-5 w-5 flex-shrink-0" />}
+              {etapa === "concluido" && !fotoSalva && <AlertCircle className="h-5 w-5 flex-shrink-0" />}
               <span className="font-medium">{mensagemStatus}</span>
             </div>
           )}
@@ -519,7 +544,8 @@ export default function EntradaAutomaticaPage() {
                       3
                     </span>
                     <span>
-                      Confirme o tipo do veículo e registre a entrada. O ticket é impresso automaticamente em seguida.
+                      Confirme o tipo do veículo e registre a entrada. A foto fica salva junto ao ticket, que é impresso
+                      automaticamente em seguida.
                     </span>
                   </li>
                 </ol>

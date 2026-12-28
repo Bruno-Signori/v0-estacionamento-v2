@@ -20,6 +20,7 @@ export interface VehicleInfo {
   plate: string
   vehicleType: string
   entryTime: Date
+  photoUrl?: string | null
   exitTime?: Date
   parkingTime?: number // em minutos
   amountToPay?: number
@@ -209,6 +210,7 @@ export default function RegistroSaida() {
         plate: data.nr_placa,
         vehicleType: data.tipo_veiculo.nm_tipo,
         entryTime: new Date(data.dt_entrada),
+        photoUrl: data.ds_foto_url ?? null,
       })
       setSearchStatus("found")
     } catch (error) {
@@ -255,6 +257,7 @@ export default function RegistroSaida() {
         plate: data.nr_placa,
         vehicleType: data.tipo_veiculo.nm_tipo,
         entryTime: new Date(data.dt_entrada),
+        photoUrl: data.ds_foto_url ?? null,
       })
       setSearchStatus("found")
     } catch (error) {
