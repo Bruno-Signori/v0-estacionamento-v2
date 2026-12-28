@@ -1,5 +1,6 @@
 import { generateText, Output } from "ai"
 import { z } from "zod"
+import { lerPlacaComOcrGratuito } from "@/lib/ler-placa-ocr"
 import { extrairPlacas, normalizarPlaca, placaValida } from "@/lib/placa"
 
 const MODELO_VISAO = "google/gemini-3-flash"
@@ -59,7 +60,20 @@ export async function lerPlacaNaFoto(bytes: Uint8Array, mediaType: string): Prom
     const placa = extrairPlacaValida(output?.placa)
     return { placa, confianca: placa ? (output?.confianca ?? null) : null, iaDisponivel: true }
   } catch (error) {
-    console.error("[ler-placa-ia] Falha ao ler a placa com IA:", error)
+    console.warn(
+      "[ler-placa-ia] IA principal indisponível, tentando OCR gratuito:",
+      error instanceof Error ? error.message : error,
+    )
+  }
+
+  const leituraOcr = await lerPlacaComOcrGratuito(bytes, mediaType)
+  if (!leituraOcr.disponivel) {
     return { placa: null, confianca: null, iaDisponivel: false }
+  }
+
+  return {
+    placa: leituraOcr.placa,
+    confianca: leituraOcr.placa ? "media" : null,
+    iaDisponivel: true,
   }
 }
