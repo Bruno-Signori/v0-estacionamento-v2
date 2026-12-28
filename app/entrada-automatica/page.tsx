@@ -1,7 +1,6 @@
 "use client"
 
 import { useEffect, useRef, useState, type FormEvent } from "react"
-import { createWorker, PSM, type Worker } from "tesseract.js"
 import { AlertCircle, Check, Info, Loader2, Printer } from "lucide-react"
 import { AppHeader } from "@/components/app-header"
 import { FotoEntrada, type FotoSelecionada } from "@/components/foto-entrada"
@@ -12,16 +11,23 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { usePrint } from "@/hooks/use-print"
-import { extrairPlacas, normalizarPlaca, placaValida } from "@/lib/placa"
+import { normalizarPlaca, placaValida } from "@/lib/placa"
 
 interface TipoVeiculo {
   id: number
   nm_tipo: string
 }
 
+interface TicketCriado {
+  nr_ticket: string
+  nr_placa: string
+  dt_entrada: string
+  id_tipo_veiculo: number
+}
+
 type Etapa = "selecao" | "processando" | "confirmacao" | "registrando" | "imprimindo" | "concluido"
 
-type ResultadoOcr = "encontrada" | "nao-encontrada" | "indisponivel" | null
+type AvisoLeitura = "nao-encontrada" | "entrada-ativa" | "indisponivel" | null
 
 const LARGURA_MAXIMA_ANALISE = 1600
 
@@ -78,58 +84,12 @@ async function criarCanvasDaFoto(arquivo: File): Promise<HTMLCanvasElement> {
 async function prepararFotoParaEnvio(arquivo: File): Promise<Blob> {
   try {
     const canvas = await criarCanvasDaFoto(arquivo)
-    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.85))
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.9))
     if (blob) return blob
   } catch (error) {
-    console.error("Erro ao reduzir a foto para envio:", error)
+    console.error("Erro ao preparar a foto para envio:", error)
   }
   return arquivo
-}
-
-function criarRecorteCentral(canvas: HTMLCanvasElement): HTMLCanvasElement | null {
-  const largura = Math.round(canvas.width * 0.7)
-  const altura = Math.round(canvas.height * 0.3)
-  if (largura < 40 || altura < 20) return null
-
-  const recorte = document.createElement("canvas")
-  recorte.width = largura
-  recorte.height = altura
-  const ctx = recorte.getContext("2d")
-  if (!ctx) return null
-
-  const x = Math.round((canvas.width - largura) / 2)
-  const y = Math.round((canvas.height - altura) / 2)
-  ctx.drawImage(canvas, x, y, largura, altura, 0, 0, largura, altura)
-
-  const imagem = ctx.getImageData(0, 0, largura, altura)
-  const dados = imagem.data
-  for (let i = 0; i < dados.length; i += 4) {
-    const cinza = dados[i] * 0.299 + dados[i + 1] * 0.587 + dados[i + 2] * 0.114
-    const contraste = Math.min(255, Math.max(0, (cinza - 128) * 1.5 + 128))
-    dados[i] = contraste
-    dados[i + 1] = contraste
-    dados[i + 2] = contraste
-  }
-  ctx.putImageData(imagem, 0, 0)
-
-  return recorte
-}
-
-async function reconhecerPlacaNaFoto(worker: Worker, arquivo: File): Promise<string | null> {
-  const canvas = await criarCanvasDaFoto(arquivo)
-
-  await worker.setParameters({ tessedit_pageseg_mode: PSM.SPARSE_TEXT })
-  const leituraGeral = await worker.recognize(canvas)
-  const placasGerais = extrairPlacas(leituraGeral.data.text)
-  if (placasGerais.length > 0) return placasGerais[0]
-
-  const recorte = criarRecorteCentral(canvas)
-  if (!recorte) return null
-
-  await worker.setParameters({ tessedit_pageseg_mode: PSM.SINGLE_LINE })
-  const leituraRecorte = await worker.recognize(recorte)
-  const placasRecorte = extrairPlacas(leituraRecorte.data.text)
-  return placasRecorte[0] ?? null
 }
 
 export default function EntradaAutomaticaPage() {
@@ -138,51 +98,18 @@ export default function EntradaAutomaticaPage() {
   const [placa, setPlaca] = useState("")
   const [tipoVeiculoId, setTipoVeiculoId] = useState("")
   const [tiposVeiculo, setTiposVeiculo] = useState<TipoVeiculo[]>([])
-  const [resultadoOcr, setResultadoOcr] = useState<ResultadoOcr>(null)
-  const [fotoSalva, setFotoSalva] = useState(true)
+  const [avisoLeitura, setAvisoLeitura] = useState<AvisoLeitura>(null)
+  const [fotoSalva, setFotoSalva] = useState(false)
+  const [fotoUrl, setFotoUrl] = useState<string | null>(null)
   const [erro, setErro] = useState<string | null>(null)
   const [mensagemStatus, setMensagemStatus] = useState("")
 
-  const workerRef = useRef<Worker | null>(null)
-  const workerPromiseRef = useRef<Promise<Worker | null> | null>(null)
   const analiseIdRef = useRef(0)
   const timerResetRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const placaInputRef = useRef<HTMLInputElement>(null)
+  const arquivoPreparadoRef = useRef<Blob | null>(null)
 
   const { printTicketAuto } = usePrint()
-
-  useEffect(() => {
-    let ativo = true
-
-    const iniciarOcr = async (): Promise<Worker | null> => {
-      try {
-        const worker = await createWorker("por", 1)
-        await worker.setParameters({
-          tessedit_char_whitelist: "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
-          tessedit_pageseg_mode: PSM.SPARSE_TEXT,
-        })
-        if (!ativo) {
-          await worker.terminate()
-          return null
-        }
-        workerRef.current = worker
-        return worker
-      } catch (error) {
-        console.error("Erro ao inicializar o OCR:", error)
-        return null
-      }
-    }
-
-    workerPromiseRef.current = iniciarOcr()
-
-    return () => {
-      ativo = false
-      if (timerResetRef.current) clearTimeout(timerResetRef.current)
-      const promessa = workerPromiseRef.current
-      promessa?.then((worker) => worker?.terminate()).catch(() => {})
-      workerRef.current = null
-    }
-  }, [])
 
   useEffect(() => {
     fetch("/api/tipos-veiculo")
@@ -217,55 +144,109 @@ export default function EntradaAutomaticaPage() {
     return carro ? String(carro.id) : ""
   }
 
-  const analisarFoto = async (arquivo: File) => {
+  const consultarTipoDoVeiculo = async (placaConsultada: string, analiseId: number) => {
+    try {
+      const resposta = await fetch(`/api/consultar-veiculo?placa=${encodeURIComponent(placaConsultada)}`)
+      if (!resposta.ok) return
+      const info = await resposta.json()
+      if (analiseId !== analiseIdRef.current) return
+      if (info?.cadastrado && info?.tipoVeiculoId) {
+        setTipoVeiculoId(String(info.tipoVeiculoId))
+      }
+    } catch (error) {
+      console.error("Erro ao consultar veículo cadastrado:", error)
+    }
+  }
+
+  const finalizarEntrada = async (ticket: TicketCriado, salvouFoto: boolean) => {
+    const tipo = tiposVeiculo.find((item) => item.id === ticket.id_tipo_veiculo)
+    const ticketData = {
+      ticketNumber: ticket.nr_ticket,
+      plate: ticket.nr_placa,
+      vehicleType: tipo?.nm_tipo || "Carro",
+      entryTime: new Date(ticket.dt_entrada),
+    }
+
+    setFotoSalva(salvouFoto)
+    setMensagemStatus(`Entrada ${ticketData.ticketNumber} registrada. Imprimindo ticket...`)
+    setEtapa("imprimindo")
+    await printTicketAuto(ticketData)
+
+    setMensagemStatus(
+      salvouFoto
+        ? `Entrada ${ticketData.ticketNumber} registrada com sucesso!`
+        : `Entrada ${ticketData.ticketNumber} registrada, mas não foi possível salvar a foto.`,
+    )
+    setEtapa("concluido")
+    timerResetRef.current = setTimeout(
+      () => {
+        removerFoto()
+      },
+      salvouFoto ? 2500 : 6000,
+    )
+  }
+
+  const processarFotoAutomatica = async (arquivo: File) => {
     const analiseId = ++analiseIdRef.current
     setEtapa("processando")
-    setResultadoOcr(null)
+    setAvisoLeitura(null)
     setErro(null)
 
     const tipoPadrao = obterTipoPadraoId()
     if (tipoPadrao) setTipoVeiculoId(tipoPadrao)
 
     try {
-      const worker = workerRef.current ?? (await (workerPromiseRef.current ?? Promise.resolve(null)))
+      const preparada = await prepararFotoParaEnvio(arquivo)
+      if (analiseId !== analiseIdRef.current) return
+      arquivoPreparadoRef.current = preparada
+
+      const formulario = new FormData()
+      formulario.append("foto", preparada, "foto-veiculo.jpg")
+
+      const resposta = await fetch("/api/entrada-automatica", {
+        method: "POST",
+        body: formulario,
+      })
+      const dados = await resposta.json().catch(() => null)
       if (analiseId !== analiseIdRef.current) return
 
-      if (!worker) {
-        setResultadoOcr("indisponivel")
-        setEtapa("confirmacao")
+      if (resposta.ok && dados?.ticket) {
+        setFotoUrl(typeof dados.fotoUrl === "string" ? dados.fotoUrl : null)
+        await finalizarEntrada(dados.ticket, Boolean(dados.fotoSalva))
         return
       }
 
-      const placaDetectada = await reconhecerPlacaNaFoto(worker, arquivo)
-      if (analiseId !== analiseIdRef.current) return
+      const salvouFoto = Boolean(dados?.fotoSalva)
+      const urlSalva = typeof dados?.fotoUrl === "string" ? dados.fotoUrl : null
+      const placaLida = dados?.placaLida ? normalizarPlaca(String(dados.placaLida)) : ""
 
-      if (placaDetectada) {
-        setPlaca(placaDetectada)
-        setResultadoOcr("encontrada")
+      setFotoSalva(salvouFoto)
+      setFotoUrl(urlSalva)
+      setPlaca(placaLida)
+      if (tipoPadrao) setTipoVeiculoId(tipoPadrao)
 
-        try {
-          const resposta = await fetch(`/api/consultar-veiculo?placa=${placaDetectada}`)
-          if (resposta.ok) {
-            const info = await resposta.json()
-            if (analiseId !== analiseIdRef.current) return
-            if (info?.cadastrado && info?.tipoVeiculoId) {
-              setTipoVeiculoId(String(info.tipoVeiculoId))
-            }
-          }
-        } catch (error) {
-          console.error("Erro ao consultar veículo cadastrado:", error)
-        }
+      if (dados?.codigo === "PLACA_NAO_LIDA") {
+        setAvisoLeitura("nao-encontrada")
+      } else if (dados?.codigo === "ENTRADA_ATIVA") {
+        setAvisoLeitura("entrada-ativa")
+      } else if (dados?.codigo === "IA_INDISPONIVEL") {
+        setAvisoLeitura("indisponivel")
       } else {
-        setPlaca("")
-        setResultadoOcr("nao-encontrada")
+        setAvisoLeitura("indisponivel")
+        if (dados?.error) setErro(String(dados.error))
+      }
+
+      if (placaLida && placaValida(placaLida)) {
+        void consultarTipoDoVeiculo(placaLida, analiseId)
       }
 
       setEtapa("confirmacao")
     } catch (error) {
-      console.error("Erro ao analisar a foto:", error)
+      console.error("Erro ao processar a foto:", error)
       if (analiseId !== analiseIdRef.current) return
-      setPlaca("")
-      setResultadoOcr("nao-encontrada")
+      setFotoSalva(false)
+      setFotoUrl(null)
+      setAvisoLeitura("indisponivel")
       setEtapa("confirmacao")
     }
   }
@@ -277,13 +258,15 @@ export default function EntradaAutomaticaPage() {
     }
     setPlaca("")
     setTipoVeiculoId("")
-    setResultadoOcr(null)
-    setFotoSalva(true)
+    setAvisoLeitura(null)
+    setFotoSalva(false)
+    setFotoUrl(null)
     setErro(null)
     setMensagemStatus("")
+    arquivoPreparadoRef.current = null
     const previewUrl = URL.createObjectURL(arquivo)
     setFoto({ arquivo, previewUrl })
-    void analisarFoto(arquivo)
+    void processarFotoAutomatica(arquivo)
   }
 
   const removerFoto = () => {
@@ -292,17 +275,19 @@ export default function EntradaAutomaticaPage() {
       clearTimeout(timerResetRef.current)
       timerResetRef.current = null
     }
+    arquivoPreparadoRef.current = null
     setFoto(null)
     setEtapa("selecao")
     setPlaca("")
     setTipoVeiculoId("")
-    setResultadoOcr(null)
-    setFotoSalva(true)
+    setAvisoLeitura(null)
+    setFotoSalva(false)
+    setFotoUrl(null)
     setErro(null)
     setMensagemStatus("")
   }
 
-  const registrarEntrada = async (event: FormEvent<HTMLFormElement>) => {
+  const registrarEntradaManual = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (!foto || etapa === "registrando" || etapa === "imprimindo") return
 
@@ -324,42 +309,25 @@ export default function EntradaAutomaticaPage() {
       const formulario = new FormData()
       formulario.append("placa", placaNormalizada)
       formulario.append("tipoVeiculoId", String(tipoVeiculoId))
-      formulario.append("foto", await prepararFotoParaEnvio(foto.arquivo), "foto-veiculo.jpg")
+
+      if (fotoUrl) {
+        formulario.append("fotoUrl", fotoUrl)
+      } else {
+        const preparada = arquivoPreparadoRef.current ?? (await prepararFotoParaEnvio(foto.arquivo))
+        formulario.append("foto", preparada, "foto-veiculo.jpg")
+      }
 
       const resposta = await fetch("/api/entrada", {
         method: "POST",
         body: formulario,
       })
-      const dados = await resposta.json()
+      const dados = await resposta.json().catch(() => null)
 
-      if (!resposta.ok) {
+      if (!resposta.ok || !dados?.ticket) {
         throw new Error(dados?.error || "Erro ao registrar a entrada")
       }
 
-      const salvouFoto = Boolean(dados?.fotoSalva)
-      setFotoSalva(salvouFoto)
-
-      const tipoSelecionado = tiposVeiculo.find((tipo) => String(tipo.id) === tipoVeiculoId)
-      const ticketData = {
-        ticketNumber: dados.ticket.nr_ticket,
-        plate: dados.ticket.nr_placa,
-        vehicleType: tipoSelecionado?.nm_tipo || "Carro",
-        entryTime: new Date(dados.ticket.dt_entrada),
-      }
-
-      setMensagemStatus(`Entrada ${ticketData.ticketNumber} registrada. Imprimindo ticket...`)
-      setEtapa("imprimindo")
-      await printTicketAuto(ticketData)
-
-      setMensagemStatus(
-        salvouFoto
-          ? `Entrada ${ticketData.ticketNumber} registrada com sucesso!`
-          : `Entrada ${ticketData.ticketNumber} registrada, mas não foi possível salvar a foto.`,
-      )
-      setEtapa("concluido")
-      timerResetRef.current = setTimeout(() => {
-        removerFoto()
-      }, salvouFoto ? 2500 : 6000)
+      await finalizarEntrada(dados.ticket, Boolean(dados.fotoSalva))
     } catch (error) {
       console.error("Erro ao registrar entrada:", error)
       setErro(error instanceof Error ? error.message : "Erro ao registrar a entrada")
@@ -367,9 +335,9 @@ export default function EntradaAutomaticaPage() {
     }
   }
 
-  const bloqueado = etapa === "registrando" || etapa === "imprimindo" || etapa === "concluido"
+  const bloqueado = etapa === "processando" || etapa === "registrando" || etapa === "imprimindo" || etapa === "concluido"
   const processando = etapa === "processando"
-  const exibindoConfirmacao = etapa === "confirmacao" || etapa === "registrando" || etapa === "imprimindo"
+  const exibindoConfirmacao = etapa === "confirmacao" || etapa === "registrando"
   const exibindoStatus = (etapa === "registrando" || etapa === "imprimindo" || etapa === "concluido") && mensagemStatus
 
   return (
@@ -380,7 +348,9 @@ export default function EntradaAutomaticaPage() {
         <div className="max-w-3xl mx-auto">
           <header className="mb-6 text-center">
             <h2 className="text-2xl font-bold text-gray-900">Entrada Automática</h2>
-            <p className="mt-1 text-gray-600">Tire ou anexe uma foto para identificar a placa e registrar a entrada</p>
+            <p className="mt-1 text-gray-600">
+              Tire uma foto do veículo inteiro: a IA lê a placa, salva a foto e registra a entrada na hora
+            </p>
           </header>
 
           {exibindoStatus && (
@@ -423,6 +393,7 @@ export default function EntradaAutomaticaPage() {
                 onRemover={removerFoto}
                 desabilitado={bloqueado}
                 permitirTroca={!bloqueado}
+                fotoSalva={fotoSalva}
               />
 
               {processando && (
@@ -432,25 +403,29 @@ export default function EntradaAutomaticaPage() {
                   className="mt-4 flex items-center justify-center gap-2 rounded-xl bg-blue-50 px-4 py-3 text-sm font-medium text-blue-700"
                 >
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  Analisando a foto e procurando a placa...
+                  Salvando a foto e lendo a placa com IA...
                 </div>
               )}
 
               {exibindoConfirmacao && (
-                <form onSubmit={registrarEntrada} className="mt-5 space-y-4" aria-busy={etapa === "registrando"}>
-                  {resultadoOcr === "encontrada" ? (
-                    <div className="flex items-start gap-2 rounded-xl border border-green-200 bg-green-50 p-3 text-sm text-green-800">
-                      <Check className="mt-0.5 h-4 w-4 flex-shrink-0" />
-                      <p>Placa lida automaticamente na foto. Confira o número e o tipo do veículo antes de registrar.</p>
-                    </div>
-                  ) : resultadoOcr ? (
+                <form onSubmit={registrarEntradaManual} className="mt-5 space-y-4" aria-busy={etapa === "registrando"}>
+                  {avisoLeitura ? (
                     <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">
                       <Info className="mt-0.5 h-4 w-4 flex-shrink-0" />
-                      <p>
-                        {resultadoOcr === "nao-encontrada"
-                          ? "Não foi possível ler a placa nessa foto. Digite a placa manualmente ou troque a foto."
-                          : "A leitura automática não está disponível neste momento. Digite a placa manualmente."}
-                      </p>
+                      <div className="space-y-1">
+                        <p>
+                          {avisoLeitura === "nao-encontrada"
+                            ? "A IA não conseguiu ler a placa nessa foto. Digite a placa manualmente ou troque a foto."
+                            : avisoLeitura === "entrada-ativa"
+                              ? "Este veículo já possui uma entrada ativa. Se a placa foi lida incorretamente, corrija abaixo. Caso contrário, troque a foto."
+                              : "Não foi possível concluir a leitura automática agora. Digite a placa manualmente para registrar a entrada."}
+                        </p>
+                        {fotoSalva && (
+                          <p className="text-xs text-amber-700">
+                            A foto já foi salva e será vinculada ao ticket ao registrar a entrada.
+                          </p>
+                        )}
+                      </div>
                     </div>
                   ) : null}
 
@@ -472,7 +447,7 @@ export default function EntradaAutomaticaPage() {
                         spellCheck={false}
                         maxLength={7}
                         required
-                        disabled={etapa === "registrando" || etapa === "imprimindo"}
+                        disabled={etapa === "registrando"}
                         aria-describedby="placa-ajuda"
                       />
                       <p id="placa-ajuda" className="text-xs text-gray-500">
@@ -488,7 +463,7 @@ export default function EntradaAutomaticaPage() {
                           setTipoVeiculoId(valor)
                           if (erro) setErro(null)
                         }}
-                        disabled={etapa === "registrando" || etapa === "imprimindo"}
+                        disabled={etapa === "registrando"}
                       >
                         <SelectTrigger id="tipo-veiculo">
                           <SelectValue placeholder="Selecione o tipo" />
@@ -507,7 +482,7 @@ export default function EntradaAutomaticaPage() {
                   <Button
                     type="submit"
                     size="lg"
-                    disabled={etapa === "registrando" || etapa === "imprimindo"}
+                    disabled={etapa === "registrando"}
                     className="w-full gap-2 bg-black text-white hover:bg-gray-800 disabled:bg-gray-400"
                   >
                     {etapa === "registrando" ? (
@@ -531,21 +506,24 @@ export default function EntradaAutomaticaPage() {
                     <span className="flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-full bg-yellow-400 text-sm font-bold text-black">
                       1
                     </span>
-                    <span>Tire uma foto do veículo na hora ou anexe uma foto da placa.</span>
+                    <span>Tire uma foto do veículo inteiro na hora ou anexe uma imagem. A foto é salva na hora.</span>
                   </li>
                   <li className="flex gap-3">
                     <span className="flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-full bg-yellow-400 text-sm font-bold text-black">
                       2
                     </span>
-                    <span>A placa é lida automaticamente a partir da foto. Confira e corrija se for preciso.</span>
+                    <span>
+                      A IA identifica a placa na foto e registra a entrada automaticamente, vinculando a foto ao
+                      ticket.
+                    </span>
                   </li>
                   <li className="flex gap-3">
                     <span className="flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-full bg-yellow-400 text-sm font-bold text-black">
                       3
                     </span>
                     <span>
-                      Confirme o tipo do veículo e registre a entrada. A foto fica salva junto ao ticket, que é impresso
-                      automaticamente em seguida.
+                      O ticket é impresso em seguida. Se a placa não for lida, você pode digitar manualmente ou trocar a
+                      foto.
                     </span>
                   </li>
                 </ol>

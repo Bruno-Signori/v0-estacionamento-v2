@@ -48,8 +48,8 @@ export interface FotoSalva {
   caminho: string
 }
 
-export async function salvarFotoDoTicket(
-  numeroTicket: string,
+async function enviarFotoParaBucket(
+  prefixoPasta: string,
   bytes: Uint8Array,
   mime: string,
 ): Promise<FotoSalva | null> {
@@ -60,8 +60,7 @@ export async function salvarFotoDoTicket(
   const agora = new Date()
   const ano = agora.getUTCFullYear()
   const mes = String(agora.getUTCMonth() + 1).padStart(2, "0")
-  const ticketSeguro = numeroTicket.replace(/[^A-Za-z0-9_-]/g, "")
-  const caminho = `tickets/${ano}/${mes}/${ticketSeguro}-${crypto.randomUUID()}.${extensao}`
+  const caminho = `${prefixoPasta}/${ano}/${mes}/${crypto.randomUUID()}.${extensao}`
 
   const { error } = await cliente.storage.from(BUCKET_FOTOS_TICKETS).upload(caminho, bytes, {
     contentType: mime,
@@ -75,6 +74,27 @@ export async function salvarFotoDoTicket(
 
   const { data } = cliente.storage.from(BUCKET_FOTOS_TICKETS).getPublicUrl(caminho)
   return { url: data.publicUrl, caminho }
+}
+
+export function salvarFotoDoTicket(numeroTicket: string, bytes: Uint8Array, mime: string) {
+  const ticketSeguro = numeroTicket.replace(/[^A-Za-z0-9_-]/g, "")
+  return enviarFotoParaBucket(`tickets/${ticketSeguro}`, bytes, mime)
+}
+
+export function salvarFotoDaEntrada(bytes: Uint8Array, mime: string) {
+  return enviarFotoParaBucket("entradas", bytes, mime)
+}
+
+export function obterCaminhoDaFotoSalva(url: string): string | null {
+  const supabaseUrl = (process.env.SUPABASE_URL ?? process.env.NEXT_PUBLIC_SUPABASE_URL ?? "").replace(/\/$/, "")
+  const prefixo = supabaseUrl ? `${supabaseUrl}/storage/v1/object/public/${BUCKET_FOTOS_TICKETS}/` : ""
+
+  if (!prefixo || !url.startsWith(prefixo)) return null
+
+  const caminho = decodeURIComponent(url.slice(prefixo.length).split("?")[0])
+  if (!caminho || caminho.includes("..") || caminho.startsWith("/")) return null
+
+  return caminho
 }
 
 export async function removerFotoDoTicket(caminho: string): Promise<void> {

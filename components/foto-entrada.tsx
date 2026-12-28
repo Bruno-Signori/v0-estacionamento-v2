@@ -1,7 +1,7 @@
 "use client"
 
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type DragEvent } from "react"
-import { AlertCircle, Camera, ImagePlus, Loader2, RefreshCw, Upload, X } from "lucide-react"
+import { AlertCircle, Camera, Check, ImagePlus, Loader2, RefreshCw, Upload, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 
 const TAMANHO_MAXIMO_BYTES = 10 * 1024 * 1024
@@ -18,6 +18,7 @@ interface FotoEntradaProps {
   onRemover: () => void
   desabilitado?: boolean
   permitirTroca?: boolean
+  fotoSalva?: boolean
 }
 
 function imagemPodeSerAberta(arquivo: File): Promise<boolean> {
@@ -42,6 +43,7 @@ export function FotoEntrada({
   onRemover,
   desabilitado = false,
   permitirTroca = true,
+  fotoSalva = false,
 }: FotoEntradaProps) {
   const videoRef = useRef<HTMLVideoElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
@@ -204,6 +206,12 @@ export function FotoEntrada({
             alt="Foto selecionada do veículo para a entrada"
             className="aspect-video w-full object-contain"
           />
+          {fotoSalva && (
+            <span className="absolute bottom-3 left-3 inline-flex items-center gap-1.5 rounded-full bg-green-600/95 px-3 py-1 text-xs font-semibold text-white shadow-sm">
+              <Check className="h-3.5 w-3.5" />
+              Foto salva
+            </span>
+          )}
           {permitirTroca && !desabilitado && (
             <Button
               type="button"
@@ -230,9 +238,9 @@ export function FotoEntrada({
 
             {streamAtivo && (
               <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-                <div className="absolute left-1/2 top-1/2 h-[30%] w-[70%] -translate-x-1/2 -translate-y-1/2 rounded-lg border-2 border-yellow-400 shadow-[0_0_0_9999px_rgba(0,0,0,0.35)]">
-                  <div className="absolute -top-8 left-1/2 -translate-x-1/2 whitespace-nowrap rounded bg-yellow-400 px-3 py-1 text-xs font-bold text-black">
-                    POSICIONE A PLACA AQUI
+                <div className="absolute inset-3 rounded-xl border-2 border-yellow-400 shadow-[0_0_0_9999px_rgba(0,0,0,0.25)]">
+                  <div className="absolute left-1/2 top-3 -translate-x-1/2 whitespace-nowrap rounded bg-yellow-400 px-3 py-1 text-xs font-bold text-black">
+                    ENQUADRE O VEÍCULO INTEIRO
                   </div>
                 </div>
               </div>
@@ -276,7 +284,7 @@ export function FotoEntrada({
           </div>
           <h3 className="text-lg font-semibold text-gray-900">Foto do veículo</h3>
           <p className="mt-1 max-w-md text-sm leading-relaxed text-gray-600">
-            Tire uma foto na hora ou anexe uma imagem da placa. A placa será lida automaticamente a partir da foto.
+            Tire uma foto do veículo inteiro ou anexe uma imagem. A IA identifica a placa a partir da foto.
           </p>
           <div className="mt-5 flex w-full flex-col gap-3 sm:w-auto sm:flex-row">
             <Button
