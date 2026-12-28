@@ -1,741 +1,533 @@
 "use client"
 
-import { useState, useEffect, useRef, useCallback } from "react"
-import { Card, CardContent } from "@/components/ui/card"
-import { Button } from "@/components/ui/button"
+import { useEffect, useRef, useState, type FormEvent } from "react"
+import { createWorker, PSM, type Worker } from "tesseract.js"
+import { AlertCircle, Check, Info, Loader2, Printer } from "lucide-react"
 import { AppHeader } from "@/components/app-header"
+import { FotoEntrada, type FotoSelecionada } from "@/components/foto-entrada"
 import { QuickNav } from "@/components/quick-nav"
-import { Camera, CameraOff, Car, Check, X, RefreshCw, Volume2, VolumeX, Loader2, ScanLine, Printer } from "lucide-react"
-import { createWorker, type Worker } from "tesseract.js"
+import { Button } from "@/components/ui/button"
+import { Card, CardContent } from "@/components/ui/card"
+import { Input } from "@/components/ui/input"
+import { Label } from "@/components/ui/label"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { usePrint } from "@/hooks/use-print"
+import { extrairPlacas, normalizarPlaca, placaValida } from "@/lib/placa"
 
-interface VeiculoDetectado {
-  placa: string
-  marca?: string
-  modelo?: string
-  cor?: string
-  tipoVeiculo?: string
-  tipoVeiculoId?: number
-  confianca: number
+interface TipoVeiculo {
+  id: number
+  nm_tipo: string
 }
 
-const PADROES_PLACA = {
-  MERCOSUL: /^[A-Z]{3}[0-9][A-Z][0-9]{2}$/,
-  ANTIGA: /^[A-Z]{3}[0-9]{4}$/,
-}
+type Etapa = "selecao" | "processando" | "confirmacao" | "registrando" | "imprimindo" | "concluido"
 
-function extrairPlacas(texto: string): string[] {
-  const textoLimpo = texto.toUpperCase().replace(/[^A-Z0-9\s]/g, "")
-  const palavras = textoLimpo.split(/\s+/)
-  const placas: string[] = []
+type ResultadoOcr = "encontrada" | "nao-encontrada" | "indisponivel" | null
 
-  for (const palavra of palavras) {
-    const limpa = palavra.replace(/\s/g, "")
-    if (limpa.length === 7) {
-      if (PADROES_PLACA.MERCOSUL.test(limpa) || PADROES_PLACA.ANTIGA.test(limpa)) {
-        placas.push(limpa)
-      }
+const LARGURA_MAXIMA_ANALISE = 1600
+
+function carregarImagem(arquivo: File): Promise<{ imagem: HTMLImageElement; url: string }> {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(arquivo)
+    const imagem = new Image()
+    imagem.onload = () => resolve({ imagem, url })
+    imagem.onerror = () => {
+      URL.revokeObjectURL(url)
+      reject(new Error("Formato de imagem não suportado pelo navegador"))
     }
-  }
-
-  const textoSemEspaco = textoLimpo.replace(/\s/g, "")
-  for (let i = 0; i <= textoSemEspaco.length - 7; i++) {
-    const possivel = textoSemEspaco.substring(i, i + 7)
-    if (PADROES_PLACA.MERCOSUL.test(possivel) || PADROES_PLACA.ANTIGA.test(possivel)) {
-      if (!placas.includes(possivel)) {
-        placas.push(possivel)
-      }
-    }
-  }
-
-  return placas
+    imagem.src = url
+  })
 }
 
-function formatarPlaca(placa: string): string {
-  if (PADROES_PLACA.ANTIGA.test(placa)) {
-    return `${placa.slice(0, 3)}-${placa.slice(3)}`
+async function criarCanvasDaFoto(arquivo: File): Promise<HTMLCanvasElement> {
+  let fonte: ImageBitmap | HTMLImageElement
+  let urlParaLiberar: string | null = null
+
+  if (typeof createImageBitmap === "function") {
+    try {
+      fonte = await createImageBitmap(arquivo, { imageOrientation: "from-image" })
+    } catch {
+      const { imagem, url } = await carregarImagem(arquivo)
+      fonte = imagem
+      urlParaLiberar = url
+    }
+  } else {
+    const { imagem, url } = await carregarImagem(arquivo)
+    fonte = imagem
+    urlParaLiberar = url
   }
-  return placa
+
+  try {
+    const largura = fonte instanceof HTMLImageElement ? fonte.naturalWidth : fonte.width
+    const altura = fonte instanceof HTMLImageElement ? fonte.naturalHeight : fonte.height
+    if (!largura || !altura) throw new Error("Imagem sem dimensões válidas")
+
+    const escala = Math.min(1, LARGURA_MAXIMA_ANALISE / Math.max(largura, altura))
+    const canvas = document.createElement("canvas")
+    canvas.width = Math.max(1, Math.round(largura * escala))
+    canvas.height = Math.max(1, Math.round(altura * escala))
+    const ctx = canvas.getContext("2d")
+    if (!ctx) throw new Error("Não foi possível preparar a imagem para leitura")
+    ctx.drawImage(fonte, 0, 0, canvas.width, canvas.height)
+    return canvas
+  } finally {
+    if (!(fonte instanceof HTMLImageElement)) fonte.close()
+    if (urlParaLiberar) URL.revokeObjectURL(urlParaLiberar)
+  }
+}
+
+function criarRecorteCentral(canvas: HTMLCanvasElement): HTMLCanvasElement | null {
+  const largura = Math.round(canvas.width * 0.7)
+  const altura = Math.round(canvas.height * 0.3)
+  if (largura < 40 || altura < 20) return null
+
+  const recorte = document.createElement("canvas")
+  recorte.width = largura
+  recorte.height = altura
+  const ctx = recorte.getContext("2d")
+  if (!ctx) return null
+
+  const x = Math.round((canvas.width - largura) / 2)
+  const y = Math.round((canvas.height - altura) / 2)
+  ctx.drawImage(canvas, x, y, largura, altura, 0, 0, largura, altura)
+
+  const imagem = ctx.getImageData(0, 0, largura, altura)
+  const dados = imagem.data
+  for (let i = 0; i < dados.length; i += 4) {
+    const cinza = dados[i] * 0.299 + dados[i + 1] * 0.587 + dados[i + 2] * 0.114
+    const contraste = Math.min(255, Math.max(0, (cinza - 128) * 1.5 + 128))
+    dados[i] = contraste
+    dados[i + 1] = contraste
+    dados[i + 2] = contraste
+  }
+  ctx.putImageData(imagem, 0, 0)
+
+  return recorte
+}
+
+async function reconhecerPlacaNaFoto(worker: Worker, arquivo: File): Promise<string | null> {
+  const canvas = await criarCanvasDaFoto(arquivo)
+
+  await worker.setParameters({ tessedit_pageseg_mode: PSM.SPARSE_TEXT })
+  const leituraGeral = await worker.recognize(canvas)
+  const placasGerais = extrairPlacas(leituraGeral.data.text)
+  if (placasGerais.length > 0) return placasGerais[0]
+
+  const recorte = criarRecorteCentral(canvas)
+  if (!recorte) return null
+
+  await worker.setParameters({ tessedit_pageseg_mode: PSM.SINGLE_LINE })
+  const leituraRecorte = await worker.recognize(recorte)
+  const placasRecorte = extrairPlacas(leituraRecorte.data.text)
+  return placasRecorte[0] ?? null
 }
 
 export default function EntradaAutomaticaPage() {
-  const videoRef = useRef<HTMLVideoElement>(null)
-  const canvasRef = useRef<HTMLCanvasElement>(null)
-  const processCanvasRef = useRef<HTMLCanvasElement>(null)
-  const streamRef = useRef<MediaStream | null>(null)
-  const intervalRef = useRef<NodeJS.Timeout | null>(null)
-  const workerRef = useRef<Worker | null>(null)
-
-  const [cameraAtiva, setCameraAtiva] = useState(false)
-  const [processando, setProcessando] = useState(false)
-  const [veiculoDetectado, setVeiculoDetectado] = useState<VeiculoDetectado | null>(null)
-  const [mostrarConfirmacao, setMostrarConfirmacao] = useState(false)
+  const [foto, setFoto] = useState<FotoSelecionada | null>(null)
+  const [etapa, setEtapa] = useState<Etapa>("selecao")
+  const [placa, setPlaca] = useState("")
+  const [tipoVeiculoId, setTipoVeiculoId] = useState("")
+  const [tiposVeiculo, setTiposVeiculo] = useState<TipoVeiculo[]>([])
+  const [resultadoOcr, setResultadoOcr] = useState<ResultadoOcr>(null)
   const [erro, setErro] = useState<string | null>(null)
-  const [somAtivo, setSomAtivo] = useState(true)
-  const [ultimaPlacaDetectada, setUltimaPlacaDetectada] = useState<string | null>(null)
-  const [tiposVeiculo, setTiposVeiculo] = useState<any[]>([])
-  const [cameraDisponivel, setCameraDisponivel] = useState(true)
-  const [registrando, setRegistrando] = useState(false)
-  const [ocrPronto, setOcrPronto] = useState(false)
-  const [carregandoOcr, setCarregandoOcr] = useState(false)
-  const [statusOcr, setStatusOcr] = useState("")
-  const [ultimoTextoDetectado, setUltimoTextoDetectado] = useState("")
-  const [tentativas, setTentativas] = useState(0)
-  const [etapaAtual, setEtapaAtual] = useState<"aguardando" | "registrando" | "imprimindo" | "concluido">("aguardando")
   const [mensagemStatus, setMensagemStatus] = useState("")
 
-  const { printTicketAuto, isPrinting } = usePrint()
+  const workerRef = useRef<Worker | null>(null)
+  const workerPromiseRef = useRef<Promise<Worker | null> | null>(null)
+  const analiseIdRef = useRef(0)
+  const timerResetRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const placaInputRef = useRef<HTMLInputElement>(null)
+
+  const { printTicketAuto } = usePrint()
 
   useEffect(() => {
-    const initWorker = async () => {
-      setCarregandoOcr(true)
-      setStatusOcr("Carregando OCR...")
+    let ativo = true
 
+    const iniciarOcr = async (): Promise<Worker | null> => {
       try {
-        const worker = await createWorker("por", 1, {
-          logger: (m) => {
-            if (m.status === "recognizing text") {
-              setStatusOcr(`Processando: ${Math.round(m.progress * 100)}%`)
-            }
-          },
-        })
-
+        const worker = await createWorker("por", 1)
         await worker.setParameters({
           tessedit_char_whitelist: "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
-          tessedit_pageseg_mode: "7",
+          tessedit_pageseg_mode: PSM.SPARSE_TEXT,
         })
-
+        if (!ativo) {
+          await worker.terminate()
+          return null
+        }
         workerRef.current = worker
-        setOcrPronto(true)
-        setStatusOcr("OCR pronto!")
+        return worker
       } catch (error) {
-        console.error("Erro ao inicializar OCR:", error)
-        setStatusOcr("Erro ao carregar OCR")
-        setErro("Não foi possível inicializar o reconhecimento de texto")
-      } finally {
-        setCarregandoOcr(false)
+        console.error("[v0] Erro ao inicializar o OCR:", error)
+        return null
       }
     }
 
-    initWorker()
+    workerPromiseRef.current = iniciarOcr()
 
     return () => {
-      if (workerRef.current) {
-        workerRef.current.terminate()
-      }
+      ativo = false
+      if (timerResetRef.current) clearTimeout(timerResetRef.current)
+      const promessa = workerPromiseRef.current
+      promessa?.then((worker) => worker?.terminate()).catch(() => {})
+      workerRef.current = null
     }
   }, [])
 
   useEffect(() => {
     fetch("/api/tipos-veiculo")
-      .then((res) => res.json())
-      .then((data) => setTiposVeiculo(data))
-      .catch((err) => console.error("Erro ao carregar tipos:", err))
+      .then((resposta) => {
+        if (!resposta.ok) throw new Error("Falha ao carregar tipos de veículo")
+        return resposta.json()
+      })
+      .then((dados) => {
+        if (Array.isArray(dados)) setTiposVeiculo(dados)
+      })
+      .catch((error) => {
+        console.error("[v0] Erro ao carregar tipos de veículo:", error)
+        setErro("Não foi possível carregar os tipos de veículo. Recarregue a página.")
+      })
   }, [])
 
-  const tocarSom = useCallback(
-    (tipo: "sucesso" | "erro" | "impressao") => {
-      if (!somAtivo) return
-
-      try {
-        const audioContext = new (window.AudioContext || (window as any).webkitAudioContext)()
-        const oscillator = audioContext.createOscillator()
-        const gainNode = audioContext.createGain()
-
-        oscillator.connect(gainNode)
-        gainNode.connect(audioContext.destination)
-
-        if (tipo === "sucesso") {
-          oscillator.frequency.setValueAtTime(880, audioContext.currentTime)
-          oscillator.frequency.setValueAtTime(1100, audioContext.currentTime + 0.1)
-        } else if (tipo === "impressao") {
-          // Som diferente para impressão
-          oscillator.frequency.setValueAtTime(660, audioContext.currentTime)
-          oscillator.frequency.setValueAtTime(880, audioContext.currentTime + 0.15)
-          oscillator.frequency.setValueAtTime(1100, audioContext.currentTime + 0.3)
-        } else {
-          oscillator.frequency.setValueAtTime(300, audioContext.currentTime)
-        }
-
-        gainNode.gain.setValueAtTime(0.3, audioContext.currentTime)
-        gainNode.gain.exponentialRampToValueAtTime(0.01, audioContext.currentTime + 0.4)
-
-        oscillator.start(audioContext.currentTime)
-        oscillator.stop(audioContext.currentTime + 0.4)
-      } catch (e) {
-        console.error("Erro ao tocar som:", e)
-      }
-    },
-    [somAtivo],
-  )
-
-  const iniciarCamera = async () => {
-    try {
-      setErro(null)
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: "environment",
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
-        },
-      })
-
-      streamRef.current = stream
-
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream
-        await videoRef.current.play()
-      }
-
-      setCameraAtiva(true)
-      setTentativas(0)
-      setEtapaAtual("aguardando")
-    } catch (error: any) {
-      console.error("Erro ao acessar câmera:", error)
-      setCameraDisponivel(false)
-      setErro("Não foi possível acessar a câmera. Verifique as permissões do navegador.")
+  useEffect(() => {
+    const url = foto?.previewUrl
+    return () => {
+      if (url) URL.revokeObjectURL(url)
     }
-  }
-
-  const pararCamera = () => {
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((track) => track.stop())
-      streamRef.current = null
-    }
-
-    if (intervalRef.current) {
-      clearInterval(intervalRef.current)
-      intervalRef.current = null
-    }
-
-    setCameraAtiva(false)
-    setVeiculoDetectado(null)
-    setMostrarConfirmacao(false)
-    setUltimoTextoDetectado("")
-    setEtapaAtual("aguardando")
-  }
-
-  const preprocessarImagem = (ctx: CanvasRenderingContext2D, width: number, height: number) => {
-    const imageData = ctx.getImageData(0, 0, width, height)
-    const data = imageData.data
-
-    for (let i = 0; i < data.length; i += 4) {
-      const gray = data[i] * 0.299 + data[i + 1] * 0.587 + data[i + 2] * 0.114
-      const contraste = (gray - 128) * 1.5 + 128
-      const threshold = 127
-      const valor = contraste > threshold ? 255 : 0
-
-      data[i] = valor
-      data[i + 1] = valor
-      data[i + 2] = valor
-    }
-
-    ctx.putImageData(imageData, 0, 0)
-  }
-
-  const capturarEProcessar = useCallback(async () => {
-    if (
-      !videoRef.current ||
-      !canvasRef.current ||
-      !processCanvasRef.current ||
-      processando ||
-      mostrarConfirmacao ||
-      !workerRef.current ||
-      !ocrPronto ||
-      etapaAtual !== "aguardando"
-    )
-      return
-
-    const video = videoRef.current
-    const canvas = canvasRef.current
-    const processCanvas = processCanvasRef.current
-    const ctx = canvas.getContext("2d")
-    const processCtx = processCanvas.getContext("2d")
-
-    if (!ctx || !processCtx) return
-
-    canvas.width = video.videoWidth
-    canvas.height = video.videoHeight
-    ctx.drawImage(video, 0, 0)
-
-    const plateRegion = {
-      x: video.videoWidth * 0.15,
-      y: video.videoHeight * 0.35,
-      width: video.videoWidth * 0.7,
-      height: video.videoHeight * 0.3,
-    }
-
-    processCanvas.width = plateRegion.width
-    processCanvas.height = plateRegion.height
-
-    processCtx.drawImage(
-      canvas,
-      plateRegion.x,
-      plateRegion.y,
-      plateRegion.width,
-      plateRegion.height,
-      0,
-      0,
-      plateRegion.width,
-      plateRegion.height,
-    )
-
-    preprocessarImagem(processCtx, processCanvas.width, processCanvas.height)
-
-    setProcessando(true)
-    setTentativas((prev) => prev + 1)
-
-    try {
-      const { data } = await workerRef.current.recognize(processCanvas)
-
-      const textoDetectado = data.text.trim()
-      setUltimoTextoDetectado(textoDetectado)
-
-      const placasEncontradas = extrairPlacas(textoDetectado)
-
-      if (placasEncontradas.length > 0) {
-        const placaDetectada = placasEncontradas[0]
-
-        if (placaDetectada !== ultimaPlacaDetectada) {
-          setUltimaPlacaDetectada(placaDetectada)
-
-          const infoResponse = await fetch(`/api/consultar-veiculo?placa=${placaDetectada}`)
-          const infoData = await infoResponse.json()
-
-          const veiculoInfo: VeiculoDetectado = {
-            placa: formatarPlaca(placaDetectada),
-            marca: infoData.marca || "Não identificada",
-            modelo: infoData.modelo || "Não identificado",
-            cor: infoData.cor || "Não identificada",
-            tipoVeiculo: infoData.tipoVeiculo || "Carro",
-            tipoVeiculoId: infoData.tipoVeiculoId || tiposVeiculo[0]?.id,
-            confianca: data.confidence / 100,
-          }
-
-          setVeiculoDetectado(veiculoInfo)
-          setMostrarConfirmacao(true)
-          tocarSom("sucesso")
-        }
-      }
-    } catch (error) {
-      console.error("Erro ao processar OCR:", error)
-    } finally {
-      setProcessando(false)
-    }
-  }, [processando, mostrarConfirmacao, ultimaPlacaDetectada, tiposVeiculo, tocarSom, ocrPronto, etapaAtual])
+  }, [foto?.previewUrl])
 
   useEffect(() => {
-    if (cameraAtiva && ocrPronto && !mostrarConfirmacao && etapaAtual === "aguardando") {
-      intervalRef.current = setInterval(() => {
-        capturarEProcessar()
-      }, 2000)
+    if (!foto || tipoVeiculoId || tiposVeiculo.length === 0) return
+    const carro = tiposVeiculo.find((tipo) => tipo.nm_tipo.toLowerCase().includes("carro"))
+    if (carro) setTipoVeiculoId(String(carro.id))
+  }, [foto, tipoVeiculoId, tiposVeiculo])
 
-      return () => {
-        if (intervalRef.current) {
-          clearInterval(intervalRef.current)
-        }
-      }
-    }
-  }, [cameraAtiva, ocrPronto, mostrarConfirmacao, etapaAtual, capturarEProcessar])
+  const obterTipoPadraoId = () => {
+    const carro = tiposVeiculo.find((tipo) => tipo.nm_tipo.toLowerCase().includes("carro"))
+    return carro ? String(carro.id) : ""
+  }
 
-  const confirmarEntrada = async () => {
-    if (!veiculoDetectado) return
-
-    setRegistrando(true)
+  const analisarFoto = async (arquivo: File) => {
+    const analiseId = ++analiseIdRef.current
+    setEtapa("processando")
+    setResultadoOcr(null)
     setErro(null)
-    setEtapaAtual("registrando")
-    setMensagemStatus("Registrando entrada...")
+
+    const tipoPadrao = obterTipoPadraoId()
+    if (tipoPadrao) setTipoVeiculoId(tipoPadrao)
 
     try {
-      const response = await fetch("/api/entrada", {
+      const worker = workerRef.current ?? (await (workerPromiseRef.current ?? Promise.resolve(null)))
+      if (analiseId !== analiseIdRef.current) return
+
+      if (!worker) {
+        setResultadoOcr("indisponivel")
+        setEtapa("confirmacao")
+        return
+      }
+
+      const placaDetectada = await reconhecerPlacaNaFoto(worker, arquivo)
+      if (analiseId !== analiseIdRef.current) return
+
+      if (placaDetectada) {
+        setPlaca(placaDetectada)
+        setResultadoOcr("encontrada")
+
+        try {
+          const resposta = await fetch(`/api/consultar-veiculo?placa=${placaDetectada}`)
+          if (resposta.ok) {
+            const info = await resposta.json()
+            if (analiseId !== analiseIdRef.current) return
+            if (info?.cadastrado && info?.tipoVeiculoId) {
+              setTipoVeiculoId(String(info.tipoVeiculoId))
+            }
+          }
+        } catch (error) {
+          console.error("[v0] Erro ao consultar veículo cadastrado:", error)
+        }
+      } else {
+        setPlaca("")
+        setResultadoOcr("nao-encontrada")
+      }
+
+      setEtapa("confirmacao")
+    } catch (error) {
+      console.error("[v0] Erro ao analisar a foto:", error)
+      if (analiseId !== analiseIdRef.current) return
+      setPlaca("")
+      setResultadoOcr("nao-encontrada")
+      setEtapa("confirmacao")
+    }
+  }
+
+  const selecionarFoto = (arquivo: File) => {
+    if (timerResetRef.current) {
+      clearTimeout(timerResetRef.current)
+      timerResetRef.current = null
+    }
+    setPlaca("")
+    setTipoVeiculoId("")
+    setResultadoOcr(null)
+    setErro(null)
+    setMensagemStatus("")
+    const previewUrl = URL.createObjectURL(arquivo)
+    setFoto({ arquivo, previewUrl })
+    void analisarFoto(arquivo)
+  }
+
+  const removerFoto = () => {
+    analiseIdRef.current += 1
+    if (timerResetRef.current) {
+      clearTimeout(timerResetRef.current)
+      timerResetRef.current = null
+    }
+    setFoto(null)
+    setEtapa("selecao")
+    setPlaca("")
+    setTipoVeiculoId("")
+    setResultadoOcr(null)
+    setErro(null)
+    setMensagemStatus("")
+  }
+
+  const registrarEntrada = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (!foto || etapa === "registrando" || etapa === "imprimindo") return
+
+    const placaNormalizada = normalizarPlaca(placa)
+    if (!placaValida(placaNormalizada)) {
+      setErro("Informe uma placa válida no formato ABC1234 ou ABC1D23.")
+      placaInputRef.current?.focus()
+      return
+    }
+    if (!tipoVeiculoId) {
+      setErro("Selecione o tipo de veículo para continuar.")
+      return
+    }
+
+    setErro(null)
+    setEtapa("registrando")
+
+    try {
+      const resposta = await fetch("/api/entrada", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          placa: veiculoDetectado.placa.replace("-", ""),
-          tipoVeiculoId: veiculoDetectado.tipoVeiculoId,
-          marca: veiculoDetectado.marca,
-          modelo: veiculoDetectado.modelo,
-          cor: veiculoDetectado.cor,
+          placa: placaNormalizada,
+          tipoVeiculoId: Number(tipoVeiculoId),
         }),
       })
+      const dados = await resposta.json()
 
-      const data = await response.json()
-
-      if (!response.ok) {
-        throw new Error(data.error || "Erro ao registrar entrada")
+      if (!resposta.ok) {
+        throw new Error(dados?.error || "Erro ao registrar a entrada")
       }
 
-      // Entrada registrada com sucesso
-      setEtapaAtual("imprimindo")
-      setMensagemStatus("Imprimindo ticket...")
-      tocarSom("impressao")
-
-      // Preparar dados do ticket
+      const tipoSelecionado = tiposVeiculo.find((tipo) => String(tipo.id) === tipoVeiculoId)
       const ticketData = {
-        ticketNumber: data.ticket.nr_ticket,
-        plate: data.ticket.nr_placa,
-        vehicleType: veiculoDetectado.tipoVeiculo || "Carro",
-        entryTime: new Date(data.ticket.dt_entrada),
-        marca: veiculoDetectado.marca,
-        modelo: veiculoDetectado.modelo,
-        cor: veiculoDetectado.cor,
+        ticketNumber: dados.ticket.nr_ticket,
+        plate: dados.ticket.nr_placa,
+        vehicleType: tipoSelecionado?.nm_tipo || "Carro",
+        entryTime: new Date(dados.ticket.dt_entrada),
       }
 
-      // Fechar modal de confirmação imediatamente
-      setMostrarConfirmacao(false)
-
-      // Imprimir automaticamente
+      setMensagemStatus(`Entrada ${ticketData.ticketNumber} registrada. Imprimindo ticket...`)
+      setEtapa("imprimindo")
       await printTicketAuto(ticketData)
 
-      // Após impressão, mostrar sucesso brevemente e voltar para câmera
-      setEtapaAtual("concluido")
-      setMensagemStatus(`Entrada ${ticketData.ticketNumber} registrada!`)
-      tocarSom("sucesso")
-
-      // Após 2 segundos, resetar para próximo veículo
-      setTimeout(() => {
-        setVeiculoDetectado(null)
-        setUltimaPlacaDetectada(null)
-        setTentativas(0)
-        setEtapaAtual("aguardando")
-        setMensagemStatus("")
-      }, 2000)
-    } catch (error: any) {
-      setErro(error.message)
-      tocarSom("erro")
-      setEtapaAtual("aguardando")
-      setMensagemStatus("")
-    } finally {
-      setRegistrando(false)
+      setMensagemStatus(`Entrada ${ticketData.ticketNumber} registrada com sucesso!`)
+      setEtapa("concluido")
+      timerResetRef.current = setTimeout(() => {
+        removerFoto()
+      }, 2500)
+    } catch (error) {
+      console.error("[v0] Erro ao registrar entrada:", error)
+      setErro(error instanceof Error ? error.message : "Erro ao registrar a entrada")
+      setEtapa("confirmacao")
     }
   }
 
-  const cancelarDeteccao = () => {
-    setMostrarConfirmacao(false)
-    setVeiculoDetectado(null)
-    setUltimaPlacaDetectada(null)
-    setEtapaAtual("aguardando")
-  }
-
-  useEffect(() => {
-    return () => {
-      pararCamera()
-    }
-  }, [])
+  const bloqueado = etapa === "registrando" || etapa === "imprimindo" || etapa === "concluido"
+  const processando = etapa === "processando"
+  const exibindoConfirmacao = etapa === "confirmacao" || etapa === "registrando" || etapa === "imprimindo"
+  const exibindoStatus = (etapa === "registrando" || etapa === "imprimindo" || etapa === "concluido") && mensagemStatus
 
   return (
     <div className="min-h-screen bg-gray-50 flex flex-col">
       <AppHeader title="Entrada Automática" />
 
-      <div className="flex-1 p-4 md:p-8 pb-20 md:pb-8">
-        <div className="max-w-4xl mx-auto">
+      <main className="flex-1 p-4 md:p-8 pb-20 md:pb-8">
+        <div className="max-w-3xl mx-auto">
           <header className="mb-6 text-center">
             <h2 className="text-2xl font-bold text-gray-900">Entrada Automática</h2>
-            <p className="mt-1 text-gray-600">Posicione a placa do veículo na área indicada</p>
+            <p className="mt-1 text-gray-600">Tire ou anexe uma foto para identificar a placa e registrar a entrada</p>
           </header>
 
-          {carregandoOcr && (
-            <div className="mb-4 p-4 bg-blue-50 border border-blue-200 rounded-lg text-blue-700 flex items-center gap-3">
-              <Loader2 className="h-5 w-5 animate-spin" />
-              <div>
-                <p className="font-medium">Inicializando sistema de reconhecimento...</p>
-                <p className="text-sm">{statusOcr}</p>
-              </div>
-            </div>
-          )}
-
-          {erro && (
-            <div className="mb-4 p-4 bg-red-50 border border-red-200 rounded-lg text-red-600 flex items-center gap-2">
-              <X className="h-5 w-5" />
-              {erro}
-            </div>
-          )}
-
-          {etapaAtual !== "aguardando" && mensagemStatus && (
+          {exibindoStatus && (
             <div
-              className={`mb-4 p-4 rounded-lg flex items-center gap-3 ${
-                etapaAtual === "registrando"
-                  ? "bg-blue-50 border border-blue-200 text-blue-700"
-                  : etapaAtual === "imprimindo"
-                    ? "bg-yellow-50 border border-yellow-200 text-yellow-700"
-                    : "bg-green-50 border border-green-200 text-green-700"
+              role="status"
+              aria-live="polite"
+              className={`mb-4 flex items-center gap-3 rounded-lg border p-4 ${
+                etapa === "registrando"
+                  ? "border-blue-200 bg-blue-50 text-blue-700"
+                  : etapa === "imprimindo"
+                    ? "border-yellow-200 bg-yellow-50 text-yellow-700"
+                    : "border-green-200 bg-green-50 text-green-700"
               }`}
             >
-              {etapaAtual === "registrando" && <Loader2 className="h-5 w-5 animate-spin" />}
-              {etapaAtual === "imprimindo" && <Printer className="h-5 w-5 animate-pulse" />}
-              {etapaAtual === "concluido" && <Check className="h-5 w-5" />}
+              {etapa === "registrando" && <Loader2 className="h-5 w-5 flex-shrink-0 animate-spin" />}
+              {etapa === "imprimindo" && <Printer className="h-5 w-5 flex-shrink-0 animate-pulse" />}
+              {etapa === "concluido" && <Check className="h-5 w-5 flex-shrink-0" />}
               <span className="font-medium">{mensagemStatus}</span>
             </div>
           )}
 
-          <Card className="mb-6 overflow-hidden rounded-2xl border-gray-200 shadow-lg">
-            <CardContent className="p-0 relative">
-              <div className="relative aspect-video bg-gray-900 flex items-center justify-center">
-                <video
-                  ref={videoRef}
-                  className={`w-full h-full object-cover ${!cameraAtiva ? "hidden" : ""}`}
-                  playsInline
-                  muted
-                />
-
-                <canvas ref={canvasRef} className="hidden" />
-                <canvas ref={processCanvasRef} className="hidden" />
-
-                {!cameraAtiva && (
-                  <div className="text-center text-gray-400">
-                    <CameraOff className="h-16 w-16 mx-auto mb-4" />
-                    <p>Câmera desativada</p>
-                    {!ocrPronto && !carregandoOcr && (
-                      <p className="text-sm mt-2 text-yellow-500">OCR não está pronto</p>
-                    )}
-                  </div>
-                )}
-
-                {cameraAtiva && (
-                  <div className="absolute inset-0 pointer-events-none">
-                    <div className="absolute inset-0 bg-black/40" />
-
-                    <div
-                      className="absolute top-[35%] left-[15%] w-[70%] h-[30%] bg-transparent border-4 border-yellow-400 rounded-lg"
-                      style={{ boxShadow: "0 0 0 9999px rgba(0,0,0,0.4)" }}
-                    >
-                      <div className="absolute -top-8 left-1/2 -translate-x-1/2 bg-yellow-400 text-black text-xs font-bold px-3 py-1 rounded whitespace-nowrap">
-                        POSICIONE A PLACA AQUI
-                      </div>
-
-                      <div className="absolute -top-1 -left-1 w-6 h-6 border-t-4 border-l-4 border-yellow-400 rounded-tl-lg" />
-                      <div className="absolute -top-1 -right-1 w-6 h-6 border-t-4 border-r-4 border-yellow-400 rounded-tr-lg" />
-                      <div className="absolute -bottom-1 -left-1 w-6 h-6 border-b-4 border-l-4 border-yellow-400 rounded-bl-lg" />
-                      <div className="absolute -bottom-1 -right-1 w-6 h-6 border-b-4 border-r-4 border-yellow-400 rounded-br-lg" />
-
-                      {processando && (
-                        <div className="absolute inset-0 overflow-hidden">
-                          <div
-                            className="w-full h-1 bg-green-400 animate-pulse"
-                            style={{ animation: "scanline 1.5s ease-in-out infinite" }}
-                          />
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                <div className="absolute top-4 left-4 right-4 flex justify-between items-start">
-                  <div className="flex flex-col gap-2">
-                    {ocrPronto && cameraAtiva && (
-                      <div className="bg-green-500 text-white px-3 py-1 rounded-full text-xs flex items-center gap-2">
-                        <div className="w-2 h-2 bg-white rounded-full animate-pulse" />
-                        OCR Ativo
-                      </div>
-                    )}
-                    {cameraAtiva && (
-                      <div className="bg-gray-800/80 text-white px-3 py-1 rounded-full text-xs">
-                        Tentativas: {tentativas}
-                      </div>
-                    )}
-                  </div>
-
-                  {processando && (
-                    <div className="bg-blue-500 text-white px-3 py-1 rounded-full text-sm flex items-center gap-2">
-                      <ScanLine className="h-4 w-4 animate-pulse" />
-                      Analisando...
-                    </div>
-                  )}
-                </div>
-
-                {ultimoTextoDetectado && cameraAtiva && (
-                  <div className="absolute bottom-4 left-4 right-4">
-                    <div className="bg-black/70 text-white px-3 py-2 rounded-lg text-xs font-mono max-h-16 overflow-auto">
-                      <span className="text-gray-400">Detectado: </span>
-                      {ultimoTextoDetectado || "Aguardando..."}
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              <div className="p-4 bg-gray-100 flex items-center justify-between">
-                <Button
-                  onClick={cameraAtiva ? pararCamera : iniciarCamera}
-                  variant={cameraAtiva ? "destructive" : "default"}
-                  className="gap-2"
-                  disabled={!cameraDisponivel || carregandoOcr || etapaAtual !== "aguardando"}
-                >
-                  {cameraAtiva ? (
-                    <>
-                      <CameraOff className="h-4 w-4" />
-                      Parar Câmera
-                    </>
-                  ) : (
-                    <>
-                      <Camera className="h-4 w-4" />
-                      {carregandoOcr ? "Carregando OCR..." : "Iniciar Câmera"}
-                    </>
-                  )}
-                </Button>
-
-                <div className="flex items-center gap-2">
-                  {ocrPronto && <span className="text-xs text-green-600 font-medium">OCR Pronto</span>}
-                  <Button variant="outline" size="icon" onClick={() => setSomAtivo(!somAtivo)}>
-                    {somAtivo ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
-                  </Button>
-                </div>
-              </div>
-            </CardContent>
-          </Card>
-
-          {/* Modal de Confirmação */}
-          {mostrarConfirmacao && veiculoDetectado && (
-            <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
-              <Card className="w-full max-w-md animate-in zoom-in-95 duration-200">
-                <CardContent className="p-6">
-                  <div className="text-center mb-6">
-                    <div className="w-16 h-16 bg-green-100 rounded-full flex items-center justify-center mx-auto mb-4">
-                      <Car className="h-8 w-8 text-green-600" />
-                    </div>
-                    <h3 className="text-xl font-bold text-gray-900">Veículo Detectado!</h3>
-                    <p className="text-gray-600 mt-1">Confirme para registrar e imprimir</p>
-                  </div>
-
-                  <div className="bg-gray-50 rounded-xl p-4 mb-6 space-y-3">
-                    <div className="flex justify-between items-center">
-                      <span className="text-gray-600">Placa:</span>
-                      <span className="text-2xl font-bold text-gray-900 font-mono">{veiculoDetectado.placa}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-gray-600">Marca:</span>
-                      <span className="font-medium">{veiculoDetectado.marca}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-gray-600">Modelo:</span>
-                      <span className="font-medium">{veiculoDetectado.modelo}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-gray-600">Cor:</span>
-                      <span className="font-medium">{veiculoDetectado.cor}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-gray-600">Tipo:</span>
-                      <span className="font-medium">{veiculoDetectado.tipoVeiculo}</span>
-                    </div>
-                    <div className="flex justify-between items-center pt-2 border-t">
-                      <span className="text-gray-600">Confiança:</span>
-                      <div className="flex items-center gap-2">
-                        <div className="w-24 h-2 bg-gray-200 rounded-full overflow-hidden">
-                          <div
-                            className={`h-full rounded-full ${
-                              veiculoDetectado.confianca > 0.7
-                                ? "bg-green-500"
-                                : veiculoDetectado.confianca > 0.5
-                                  ? "bg-yellow-500"
-                                  : "bg-red-500"
-                            }`}
-                            style={{ width: `${veiculoDetectado.confianca * 100}%` }}
-                          />
-                        </div>
-                        <span className="text-sm font-medium">{Math.round(veiculoDetectado.confianca * 100)}%</span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="flex gap-3">
-                    <Button
-                      variant="outline"
-                      className="flex-1 gap-2 bg-transparent"
-                      onClick={cancelarDeteccao}
-                      disabled={registrando || isPrinting}
-                    >
-                      <X className="h-4 w-4" />
-                      Cancelar
-                    </Button>
-                    <Button
-                      className="flex-1 gap-2 bg-green-600 hover:bg-green-700"
-                      onClick={confirmarEntrada}
-                      disabled={registrando || isPrinting}
-                    >
-                      {registrando ? (
-                        <>
-                          <RefreshCw className="h-4 w-4 animate-spin" />
-                          Registrando...
-                        </>
-                      ) : isPrinting ? (
-                        <>
-                          <Printer className="h-4 w-4 animate-pulse" />
-                          Imprimindo...
-                        </>
-                      ) : (
-                        <>
-                          <Check className="h-4 w-4" />
-                          Confirmar e Imprimir
-                        </>
-                      )}
-                    </Button>
-                  </div>
-
-                  <p className="text-xs text-center text-gray-500 mt-3">
-                    O ticket será impresso automaticamente após confirmar
-                  </p>
-                </CardContent>
-              </Card>
+          {erro && (
+            <div
+              role="alert"
+              className="mb-4 flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 p-4 text-red-700"
+            >
+              <AlertCircle className="mt-0.5 h-5 w-5 flex-shrink-0" />
+              <span>{erro}</span>
             </div>
           )}
 
-          {/* Instruções */}
-          {etapaAtual === "aguardando" && !mostrarConfirmacao && (
+          <Card className="mb-6 overflow-hidden rounded-2xl border-gray-200 shadow-lg">
+            <CardContent className="p-4 md:p-6">
+              <FotoEntrada
+                foto={foto}
+                onSelecionar={selecionarFoto}
+                onRemover={removerFoto}
+                desabilitado={bloqueado}
+                permitirTroca={!bloqueado}
+              />
+
+              {processando && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="mt-4 flex items-center justify-center gap-2 rounded-xl bg-blue-50 px-4 py-3 text-sm font-medium text-blue-700"
+                >
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Analisando a foto e procurando a placa...
+                </div>
+              )}
+
+              {exibindoConfirmacao && (
+                <form onSubmit={registrarEntrada} className="mt-5 space-y-4" aria-busy={etapa === "registrando"}>
+                  {resultadoOcr === "encontrada" ? (
+                    <div className="flex items-start gap-2 rounded-xl border border-green-200 bg-green-50 p-3 text-sm text-green-800">
+                      <Check className="mt-0.5 h-4 w-4 flex-shrink-0" />
+                      <p>Placa lida automaticamente na foto. Confira o número e o tipo do veículo antes de registrar.</p>
+                    </div>
+                  ) : resultadoOcr ? (
+                    <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">
+                      <Info className="mt-0.5 h-4 w-4 flex-shrink-0" />
+                      <p>
+                        {resultadoOcr === "nao-encontrada"
+                          ? "Não foi possível ler a placa nessa foto. Digite a placa manualmente ou troque a foto."
+                          : "A leitura automática não está disponível neste momento. Digite a placa manualmente."}
+                      </p>
+                    </div>
+                  ) : null}
+
+                  <div className="grid gap-4 sm:grid-cols-2">
+                    <div className="space-y-2">
+                      <Label htmlFor="placa">Placa do veículo</Label>
+                      <Input
+                        ref={placaInputRef}
+                        id="placa"
+                        placeholder="ABC1D23"
+                        value={placa}
+                        onChange={(event) => {
+                          setPlaca(normalizarPlaca(event.target.value))
+                          if (erro) setErro(null)
+                        }}
+                        className="font-mono text-lg uppercase tracking-widest"
+                        autoComplete="off"
+                        autoCapitalize="characters"
+                        spellCheck={false}
+                        maxLength={7}
+                        required
+                        disabled={etapa === "registrando" || etapa === "imprimindo"}
+                        aria-describedby="placa-ajuda"
+                      />
+                      <p id="placa-ajuda" className="text-xs text-gray-500">
+                        Formatos aceitos: ABC1234 (antigo) ou ABC1D23 (Mercosul).
+                      </p>
+                    </div>
+
+                    <div className="space-y-2">
+                      <Label htmlFor="tipo-veiculo">Tipo de veículo</Label>
+                      <Select
+                        value={tipoVeiculoId}
+                        onValueChange={(valor) => {
+                          setTipoVeiculoId(valor)
+                          if (erro) setErro(null)
+                        }}
+                        disabled={etapa === "registrando" || etapa === "imprimindo"}
+                      >
+                        <SelectTrigger id="tipo-veiculo">
+                          <SelectValue placeholder="Selecione o tipo" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {tiposVeiculo.map((tipo) => (
+                            <SelectItem key={tipo.id} value={String(tipo.id)}>
+                              {tipo.nm_tipo}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  </div>
+
+                  <Button
+                    type="submit"
+                    size="lg"
+                    disabled={etapa === "registrando" || etapa === "imprimindo"}
+                    className="w-full gap-2 bg-black text-white hover:bg-gray-800 disabled:bg-gray-400"
+                  >
+                    {etapa === "registrando" ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Printer className="h-4 w-4" />
+                    )}
+                    {etapa === "registrando" ? "Registrando entrada..." : "Registrar entrada e imprimir ticket"}
+                  </Button>
+                </form>
+              )}
+            </CardContent>
+          </Card>
+
+          {etapa === "selecao" && (
             <Card className="rounded-xl border-gray-200">
               <CardContent className="p-6">
-                <h3 className="font-semibold text-gray-900 mb-4">Como funciona:</h3>
+                <h3 className="mb-4 font-semibold text-gray-900">Como funciona</h3>
                 <ol className="space-y-3 text-gray-600">
                   <li className="flex gap-3">
-                    <span className="flex-shrink-0 w-6 h-6 bg-blue-100 text-blue-600 rounded-full flex items-center justify-center text-sm font-bold">
+                    <span className="flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-full bg-yellow-400 text-sm font-bold text-black">
                       1
                     </span>
-                    <span>Aguarde o OCR carregar (indicador verde "OCR Pronto")</span>
+                    <span>Tire uma foto do veículo na hora ou anexe uma foto da placa.</span>
                   </li>
                   <li className="flex gap-3">
-                    <span className="flex-shrink-0 w-6 h-6 bg-blue-100 text-blue-600 rounded-full flex items-center justify-center text-sm font-bold">
+                    <span className="flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-full bg-yellow-400 text-sm font-bold text-black">
                       2
                     </span>
-                    <span>Clique em "Iniciar Câmera" e permita o acesso</span>
+                    <span>A placa é lida automaticamente a partir da foto. Confira e corrija se for preciso.</span>
                   </li>
                   <li className="flex gap-3">
-                    <span className="flex-shrink-0 w-6 h-6 bg-blue-100 text-blue-600 rounded-full flex items-center justify-center text-sm font-bold">
+                    <span className="flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-full bg-yellow-400 text-sm font-bold text-black">
                       3
                     </span>
-                    <span>Posicione a placa dentro da área amarela</span>
-                  </li>
-                  <li className="flex gap-3">
-                    <span className="flex-shrink-0 w-6 h-6 bg-blue-100 text-blue-600 rounded-full flex items-center justify-center text-sm font-bold">
-                      4
-                    </span>
-                    <span>O sistema detectará automaticamente a placa</span>
-                  </li>
-                  <li className="flex gap-3">
-                    <span className="flex-shrink-0 w-6 h-6 bg-green-100 text-green-600 rounded-full flex items-center justify-center text-sm font-bold">
-                      5
-                    </span>
                     <span>
-                      <strong>Confirme e o ticket será impresso automaticamente!</strong>
+                      Confirme o tipo do veículo e registre a entrada. O ticket é impresso automaticamente em seguida.
                     </span>
                   </li>
                 </ol>
-
-                <div className="mt-4 p-3 bg-green-50 border border-green-200 rounded-lg text-sm text-green-800">
-                  <strong>Fluxo simplificado:</strong> Ao confirmar a entrada, o ticket é gerado e enviado diretamente
-                  para impressão. Após imprimir, o sistema volta automaticamente para escanear o próximo veículo.
-                </div>
               </CardContent>
             </Card>
           )}
         </div>
-      </div>
-
-      <style jsx>{`
-        @keyframes scanline {
-          0% { transform: translateY(0); }
-          50% { transform: translateY(100%); }
-          100% { transform: translateY(0); }
-        }
-      `}</style>
+      </main>
 
       <QuickNav />
     </div>
